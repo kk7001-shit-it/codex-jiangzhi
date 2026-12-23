@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Codex 降智检测：1 模型指纹  2 糖果题  3 章鱼骑车  4 全部"""
+import argparse, glob, json, math, os, re, shutil, subprocess, sys, tempfile, time, webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NAMES = {"1": "模型指纹", "2": "糖果题", "3": "章鱼骑车"}
+USAGE = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+TIMEOUT = 900
+
+
+class Fatal(RuntimeError):
+    """重试也没用的错误。"""
+
+
+def find_codex():
+    if os.environ.get("CODEX_CLI"):
+        return os.environ["CODEX_CLI"]
+    for name in ("codex.cmd", "codex.exe") if os.name == "nt" else ("codex",):
+        if shutil.which(name):
+            return shutil.which(name)
+    if os.name == "nt":
+        local, roaming = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
+        patterns = [roaming + r"\npm\codex.cmd", local + r"\OpenAI\Codex\bin\codex.exe",
+                    local + r"\OpenAI\Codex\bin\*\codex.exe", local + r"\Programs\OpenAI\Codex\**\codex.exe"]
+    else:
+        patterns = ["/Applications/Codex.app/Contents/Resources/codex",
+                    "/Applications/ChatGPT.app/Contents/Resources/codex",
+                    "/opt/homebrew/bin/codex", "/usr/local/bin/codex", str(Path.home() / ".local/bin/codex")]
+    for pattern in patterns:
+        found = [p for p in glob.glob(pattern, recursive=True) if os.path.isfile(p)]
+        if found:
+            return max(found, key=os.path.getmtime)
+    raise RuntimeError("找不到 codex 程序，请先安装命令行版 Codex 并登录")
+
+
+def config_model():
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        text = (home / "config.toml").read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    top = re.split(r"(?m)^\s*\[", text, maxsplit=1)[0]
+    match = re.search(r"""(?m)^\s*model\s*=\s*["']([^"']+)["']""", top)
+    return match.group(1) if match else None
+
+
+class Meter:
+    """一项测试的 token 用量；失败的请求如果没有返回用量，会标记为不完整。"""
+
+    def __init__(self):
+        self.calls, self.missing = 0, 0
+        self.total = dict.fromkeys(USAGE, 0)
+
+    def add(self, usage):
+        self.calls += 1
+        if not usage:
+            self.missing += 1
+            return
+        for key in USAGE:
+            self.total[key] += usage.get(key) or 0
+
+
+def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None):
+    """每次都是全新的独立会话，在空文件夹里运行，不带任何项目内容。"""
+    command = [codex, "exec", "--ephemeral", "--json", "--skip-git-repo-check", "-s", sandbox,
+               "--disable", "memories", "-c", "notify=[]", "-m", model]
+    if effort:
+        command += ["-c", f"model_reasoning_effort={effort}"]
+    # 去掉外层 Codex 会话留下的标记，其余环境（代理、CODEX_HOME 等）保持不变。
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("CODEX_SANDBOX") and k not in ("CODEX_THREAD_ID", "CODEX_CI")}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) if cwd is None else _keep(cwd) as folder:
+        try:
+            process = subprocess.run(command + ["-"], input=prompt.encode("utf-8"), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, cwd=folder, env=env, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            meter.add(None)
+            raise RuntimeError("超时")
+    answer, usage, error = "", None, ""
+    for line in process.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        item = event.get("item") or {}
+        if event.get("type") == "item.completed" and item.get("type") == "agent_message":
+            answer = item.get("text", "")
+        elif event.get("type") == "turn.completed":
+            usage = event.get("usage")
+        elif event.get("type") in ("error", "turn.failed"):
+            error = event.get("message") or (event.get("error") or {}).get("message") or error
+    meter.add(usage)
+    if process.returncode or error and not answer:
+        if "not supported" in error:
+            raise Fatal(f"你的 Codex 用不了 {model}，请更新 Codex 或换模型（{error[:120]}）")
+        detail = error or process.stderr.decode("utf-8", "replace").strip()[-300:] or "codex 运行失败"
+        raise RuntimeError(" ".join(detail.split())[:300])
+    return answer
+
+
+class _keep:
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        return self.path
+
+    def __exit__(self, *_):
+        return False
+
+
+def fingerprint(codex, model, effort, meter):
+    import codex_fingerprint as fp
+    models, detector, templates = fp.load_reference()
+    known = {m["id"] for m in models}
+    target = fp.MODEL_ALIASES.get(model, model)
+    if target not in known:
+        raise RuntimeError(f"指纹库没有 {model}，测了也不准")
+
+    def one(challenge):
+        need, error = math.ceil(challenge.expected_count * 0.55), None
+        for _ in range(2):
+            try:
+                numbers = fp.parse_numbers(ask(codex, challenge.prompt, model, effort or "low", meter))
+                if len(numbers) >= need:
+                    return numbers[:challenge.expected_count], None
+                error = "回答的数字太少"
+            except Fatal as exc:
+                return None, str(exc)
+            except RuntimeError as exc:
+                error = str(exc)
+        return None, error
+
+    challenges = fp.generate_challenges(templates)
+    with ThreadPoolExecutor(len(challenges)) as pool:
+        results = list(pool.map(one, challenges))
+    replies = [numbers for numbers, _ in results if numbers]
+    if len(replies) < len(challenges):
+        raise RuntimeError(next(error for _, error in results if error))
+    if not fp.model_like(replies):
+        raise RuntimeError("回答不像随手写的数字，无法比对")
+    best = fp.score_replies(replies, models, detector)[0]
+    same = best.model_id == target
+    return same, f"{'✅ 一致' if same else '❌ 不一致'}，最像 {best.display_name}（{best.probability:.0%}）"
+
+
+def candy(codex, model, effort, meter):
+    prompt = (ROOT / "prompts/candy.txt").read_text(encoding="utf-8")
+    answer = ask(codex, prompt, model, effort or "low", meter)
+    if not answer.strip():
+        raise RuntimeError("没有回答")
+    good = bool(re.search(r"(?<!\d)21(?!\d)", answer))
+    return good, "✅ 答对（21）" if good else "❌ 答错（正确是 21）"
+
+
+def octopus(codex, model, effort, meter):
+    prompt = (ROOT / "prompts/octopus.txt").read_text(encoding="utf-8")
+    folder = Path.home() / "codex-jiangzhi" / time.strftime("%Y%m%d-%H%M%S")
+    folder.mkdir(parents=True)
+    try:
+        answer = ask(codex, prompt, model, effort, meter, "workspace-write", str(folder))
+    except RuntimeError:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+        raise
+    pages = sorted(folder.rglob("*.html"), key=lambda p: p.stat().st_mtime)
+    if not pages:
+        code = re.search(r"```(?:html)?\s*\n(.*?)```", answer, re.S)
+        if not code:
+            raise RuntimeError("没有生成网页")
+        pages = [folder / "octopus.html"]
+        pages[0].write_text(code.group(1), encoding="utf-8")
+    try:
+        webbrowser.open(pages[-1].as_uri())
+    except Exception:
+        pass
+    return None, f"👀 自己看图：{pages[-1]}"
+
+
+RUNNERS = {"1": fingerprint, "2": candy, "3": octopus}
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tests", nargs="+", choices=["1", "2", "3", "4"])
+    parser.add_argument("-m", "--model")
+    parser.add_argument("-r", "--effort", help="推理强度；默认指纹和糖果题用 low，章鱼用你自己的设置")
+    args = parser.parse_args()
+    tests = ["1", "2", "3"] if "4" in args.tests else sorted(set(args.tests))
+    model = args.model or config_model()
+    if not model:
+        sys.exit("不知道要测哪个模型，请用 -m 指定，例如 -m gpt-6.3-astra")
+    try:
+        codex = find_codex()
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+
+    meters = {t: Meter() for t in tests}
+
+    def run(test):
+        try:
+            return RUNNERS[test](codex, model, args.effort, meters[test])
+        except Exception as exc:
+            return "error", f"⚠️ 未测成：{exc}"
+
+    with ThreadPoolExecutor(len(tests)) as pool:
+        results = dict(zip(tests, pool.map(run, tests)))
+
+    print(f"检测模型：{model}\n")
+    print("| 测试 | 结果 | 请求 | 输入 token（其中缓存） | 输出 token（其中思考） |\n|---|---|---|---|---|")
+    total, calls, missing = dict.fromkeys(USAGE, 0), 0, 0
+
+    def row(name, text, count, t, lost):
+        mark = "+" if lost else ""
+        print(f"| {name} | {text} | {count} | {t[USAGE[0]]:,}{mark}（{t[USAGE[1]]:,}） "
+              f"| {t[USAGE[2]]:,}{mark}（{t[USAGE[3]]:,}） |")
+
+    for test in tests:
+        meter = meters[test]
+        row(NAMES[test], results[test][1].replace("|", "/"), meter.calls, meter.total, meter.missing)
+        calls, missing = calls + meter.calls, missing + meter.missing
+        for key in USAGE:
+            total[key] += meter.total[key]
+    if len(tests) > 1:
+        row("合计", "", calls, total, missing)
+    if missing:
+        print("\n带 + 的表示有请求没返回用量，实际可能更多。")
+
+    finger, sweet = (results.get(t, (None,))[0] for t in "12")
+    if finger is False and sweet is False:
+        verdict = "疑似降智：指纹和糖果题都没过。隔一会儿再测一次确认。"
+    elif finger is False or sweet is False:
+        verdict = "有一项没过，不能确定，建议再测一次。"
+    elif True in (finger, sweet):
+        verdict = "没发现明显异常。"
+    elif "error" in (finger, sweet) or results.get("3", (None,))[0] == "error":
+        verdict = "没测成，无法判断。"
+    else:
+        verdict = "章鱼画得越完整、细节越多越好，请自己看图判断。"
+    print(f"\n结论：{verdict}（仅供参考）")
+    if all(r[0] == "error" for r in results.values()):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
