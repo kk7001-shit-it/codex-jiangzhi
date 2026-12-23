@@ -2,7 +2,7 @@
 
 把下面这句话发给 Codex：
 
-> 安装这个 skill：https://github.com/kk7001-shit-it/codex-jiangzhi
+> 请帮我安装这个 Codex skill：https://github.com/kk7001-shit-it/codex-jiangzhi
 
 装好后重启 Codex，新开对话说：
 
