@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Codex 降智检测：1 模型指纹  2 糖果题  3 章鱼骑车  4 全部"""
+"""Codex 降智检测：1 模型指纹  2 糖果题  3 章鱼骑车"""
 import argparse, glob, json, math, os, re, shutil, subprocess, sys, tempfile, time, webbrowser
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))  # 免安装版 Python 不会自动加入脚本目录
 NAMES = {"1": "模型指纹", "2": "糖果题", "3": "章鱼骑车"}
 USAGE = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
-TIMEOUT = 900
+TIMEOUT = 2700  # 秒；思考强度高时，章鱼题可能要十几分钟以上
 
 
 class Fatal(RuntimeError):
@@ -73,9 +72,9 @@ def config_text():
         return ""
 
 
-def config_model():
+def config_value(key):
     top = re.split(r"(?m)^\s*\[", config_text(), maxsplit=1)[0]
-    match = re.search(r"""(?m)^\s*model\s*=\s*["']([^"']+)["']""", top)
+    match = re.search(rf"""(?m)^\s*{key}\s*=\s*["']([^"']+)["']""", top)
     return match.group(1) if match else None
 
 
@@ -95,13 +94,16 @@ def session_events(thread):
                     yield event
 
 
-def session_model():
-    """从当前对话的记录里读真实模型名，避免让模型自己猜。"""
-    model = None
+def session_settings():
+    """从当前对话的记录里读真实的模型名和思考强度，避免让模型自己猜。"""
+    model = effort = None
     for event in session_events(os.environ.get("CODEX_THREAD_ID")):
         if event.get("type") == "turn_context":
-            model = (event.get("payload") or {}).get("model") or model
-    return model
+            turn = event.get("payload") or {}
+            inner = (turn.get("collaboration_mode") or {}).get("settings") or {}
+            model = turn.get("model") or inner.get("model") or model
+            effort = turn.get("effort") or turn.get("reasoning_effort") or inner.get("reasoning_effort")
+    return model, effort
 
 
 def clean(text):
@@ -189,7 +191,7 @@ def fingerprint(codex, model, effort, meter):
         need, error = math.ceil(challenge.expected_count * 0.55), None
         for _ in range(2):
             try:
-                numbers = fp.parse_numbers(ask(codex, challenge.prompt, model, effort or "low", meter))
+                numbers = fp.parse_numbers(ask(codex, challenge.prompt, model, effort, meter))
                 if len(numbers) >= need:
                     return numbers[:challenge.expected_count], None
                 error = "回答的数字太少"
@@ -200,11 +202,12 @@ def fingerprint(codex, model, effort, meter):
         return None, error
 
     challenges = fp.generate_challenges(templates)
-    with ThreadPoolExecutor(len(challenges)) as pool:
-        results = list(pool.map(one, challenges))
-    replies = [numbers for numbers, _ in results if numbers]
-    if len(replies) < len(challenges):
-        raise RuntimeError(next(error for _, error in results if error))
+    replies = []
+    for challenge in challenges:  # 一次只问一题
+        numbers, error = one(challenge)
+        if not numbers:
+            raise RuntimeError(error)
+        replies.append(numbers)
     if not fp.model_like(replies):
         raise RuntimeError("回答不像随手写的数字，无法比对")
     best = fp.score_replies(replies, models, detector)[0]
@@ -214,7 +217,7 @@ def fingerprint(codex, model, effort, meter):
 
 def candy(codex, model, effort, meter):
     prompt = (ROOT / "prompts/candy.txt").read_text(encoding="utf-8")
-    answer = ask(codex, prompt, model, effort or "low", meter)
+    answer = ask(codex, prompt, model, effort, meter)
     if not answer.strip():
         raise RuntimeError("没有回答")
     good = bool(re.search(r"(?<!\d)21(?!\d)", answer))
@@ -319,12 +322,16 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tests", nargs="+", choices=["1", "2", "3", "4"])
+    parser.add_argument("tests", nargs="+", choices=["1", "2", "3"])
     parser.add_argument("-m", "--model")
-    parser.add_argument("-r", "--effort", help="推理强度；默认指纹和糖果题用 low，章鱼用你自己的设置")
+    parser.add_argument("-r", "--effort", help="思考强度；默认指纹和糖果题用 low，章鱼用当前对话的设置")
     args = parser.parse_args()
-    tests = ["1", "2", "3"] if "4" in args.tests else sorted(set(args.tests))
-    model = args.model or session_model() or config_model()
+    tests = sorted(set(args.tests))
+    model, effort = session_settings()
+    model = args.model or model or config_value("model")
+    effort = effort or config_value("model_reasoning_effort")
+    # 指纹库是低思考强度采的，糖果题也固定用 low 才好比较；章鱼题跟随用户自己的设置。
+    efforts = {t: args.effort or (effort if t == "3" else "low") for t in tests}
     if not model:
         print("未测成：不知道要测哪个模型，请说明模型名，例如 gpt-6.3-astra")
         sys.exit(1)
@@ -338,30 +345,29 @@ def main():
 
     def run(test):
         try:
-            return RUNNERS[test](codex, model, args.effort, meters[test])
+            return RUNNERS[test](codex, model, efforts[test], meters[test])
         except Exception as exc:
             return "error", f"⚠️ 未测成：{exc}"
 
-    with ThreadPoolExecutor(len(tests)) as pool:
-        results = dict(zip(tests, pool.map(run, tests)))
+    results = {test: run(test) for test in tests}  # 按顺序，一项测完再测下一项
 
     print(f"检测模型：{model}\n")
-    print("| 测试 | 结果 | 请求 | 输入 token（其中缓存） | 输出 token（其中思考） |\n|---|---|---|---|---|")
+    print("| 测试 | 结果 | 思考强度 | 请求 | 输入 token（其中缓存） | 输出 token（其中思考） |\n|---|---|---|---|---|---|")
     total, calls, missing = dict.fromkeys(USAGE, 0), 0, 0
 
-    def row(name, text, count, t, lost):
+    def row(name, text, level, count, t, lost):
         mark = "+" if lost else ""
-        print(f"| {name} | {text} | {count} | {t[USAGE[0]]:,}{mark}（{t[USAGE[1]]:,}） "
+        print(f"| {name} | {text} | {level} | {count} | {t[USAGE[0]]:,}{mark}（{t[USAGE[1]]:,}） "
               f"| {t[USAGE[2]]:,}{mark}（{t[USAGE[3]]:,}） |")
 
     for test in tests:
         meter = meters[test]
-        row(NAMES[test], results[test][1].replace("|", "/"), meter.calls, meter.total, meter.missing)
+        row(NAMES[test], results[test][1].replace("|", "/"), efforts[test] or "默认", meter.calls, meter.total, meter.missing)
         calls, missing = calls + meter.calls, missing + meter.missing
         for key in USAGE:
             total[key] += meter.total[key]
     if len(tests) > 1:
-        row("合计", "", calls, total, missing)
+        row("合计", "", "", calls, total, missing)
     if missing:
         print("\n带 + 的表示有请求没返回用量，实际可能更多。")
 
