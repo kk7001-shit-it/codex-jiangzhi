@@ -14,14 +14,15 @@
 
 ## 需要什么
 
-- 已登录的 Codex
-- Python 3.10 以上
+- 能正常使用的 Codex，其他不用装
+
+电脑上没有可用的 Python 时，第一次检测会自动下载一份免安装版，放在用户目录的 `codex-jiangzhi/python`，不改系统设置，删掉文件夹即可。
 
 ## 给 AI 的安装步骤
 
-1. 下载本仓库，把里面的 `jiangzhi` 文件夹完整复制到 `$CODEX_HOME/skills/jiangzhi`（没设置 `CODEX_HOME` 就用用户目录下的 `.codex/skills/jiangzhi`）。没有 git 时下载 https://github.com/kk7001-shit-it/codex-jiangzhi/archive/refs/heads/main.zip
-2. 已有同名文件夹时，先问用户是否覆盖。
-3. 检查 Python 版本，低于 3.10 或没有时告诉用户，征得同意后再安装。
+1. 用系统自带的下载命令下载本仓库（不需要 Python，也不要为此安装 Python），把里面的 `jiangzhi` 文件夹完整复制到 `$CODEX_HOME/skills/jiangzhi`（没设置 `CODEX_HOME` 就用用户目录下的 `.codex/skills/jiangzhi`）。没有 git 时下载 https://github.com/kk7001-shit-it/codex-jiangzhi/archive/refs/heads/main.zip
+2. 已有同名文件夹时，用户说了重新安装或覆盖就直接替换，否则先问。
+3. 确认 `jiangzhi/SKILL.md` 和 `jiangzhi/scripts/data/shared_detector.bin` 都在。
 4. 不要修改 Codex 的配置和登录信息，不要运行检测。
 5. 完成后只回复：安装好了，请重启 Codex，新开对话说“检测降智”。
 

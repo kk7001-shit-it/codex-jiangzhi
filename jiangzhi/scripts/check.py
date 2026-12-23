@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))  # 免安装版 Python 不会自动加入脚本目录
 NAMES = {"1": "模型指纹", "2": "糖果题", "3": "章鱼骑车"}
 USAGE = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 TIMEOUT = 900
@@ -14,25 +15,54 @@ class Fatal(RuntimeError):
     """重试也没用的错误。"""
 
 
+def parent_codex():
+    """Mac / Linux：沿父进程找到正在运行的 Codex；Windows 由 run.ps1 找好传进来。"""
+    pid = os.getpid()
+    for _ in range(15):
+        try:
+            line = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, timeout=5).stdout.decode("utf-8", "replace").strip()
+            parent, command = line.split(None, 1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if os.path.basename(command) == "codex":
+            try:
+                return os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                return command if os.path.isabs(command) else None
+        pid = int(parent)
+        if pid <= 1:
+            return None
+    return None
+
+
 def find_codex():
-    if os.environ.get("CODEX_CLI"):
-        return os.environ["CODEX_CLI"]
-    for name in ("codex.cmd", "codex.exe") if os.name == "nt" else ("codex",):
-        if shutil.which(name):
-            return shutil.which(name)
-    if os.name == "nt":
+    """依次试：指定的、正在运行的、PATH 里的、常见安装位置；真能启动才算数。"""
+    windows = os.name == "nt"
+    candidates = [os.environ.get("CODEX_CLI"), os.environ.get("JIANGZHI_CODEX"), None if windows else parent_codex()]
+    candidates += [shutil.which(name) for name in (("codex.cmd", "codex.exe") if windows else ("codex",))]
+    if windows:
         local, roaming = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
-        patterns = [roaming + r"\npm\codex.cmd", local + r"\OpenAI\Codex\bin\codex.exe",
-                    local + r"\OpenAI\Codex\bin\*\codex.exe", local + r"\Programs\OpenAI\Codex\**\codex.exe"]
+        patterns = [local + r"\OpenAI\Codex\bin\codex.exe", local + r"\OpenAI\Codex\bin\*\codex.exe",
+                    local + r"\Programs\OpenAI\Codex\**\codex.exe", roaming + r"\npm\codex.cmd"]
     else:
         patterns = ["/Applications/Codex.app/Contents/Resources/codex",
                     "/Applications/ChatGPT.app/Contents/Resources/codex",
                     "/opt/homebrew/bin/codex", "/usr/local/bin/codex", str(Path.home() / ".local/bin/codex")]
     for pattern in patterns:
-        found = [p for p in glob.glob(pattern, recursive=True) if os.path.isfile(p)]
-        if found:
-            return max(found, key=os.path.getmtime)
-    raise RuntimeError("找不到 codex 程序，请先安装命令行版 Codex 并登录")
+        candidates += sorted(glob.glob(pattern, recursive=True), key=os.path.getmtime, reverse=True)
+    tried = set()
+    for path in candidates:
+        if not path or path in tried:
+            continue
+        tried.add(path)
+        try:
+            if subprocess.run([path, "exec", "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60).returncode == 0:
+                return path
+        except (OSError, subprocess.SubprocessError):
+            pass
+    raise RuntimeError("找不到能启动的 Codex 程序")
 
 
 def config_text():
@@ -49,24 +79,28 @@ def config_model():
     return match.group(1) if match else None
 
 
-def session_model():
-    """从当前对话的记录里读真实模型名，避免让模型自己猜。"""
-    thread = os.environ.get("CODEX_THREAD_ID")
+def session_events(thread):
+    """逐条读取某个对话在本机的记录。"""
     if not thread:
-        return None
+        return
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    model = None
     for path in (home / "sessions").glob(f"**/rollout-*{thread}.jsonl"):
         with open(path, encoding="utf-8", errors="replace") as lines:
             for line in lines:
-                if '"turn_context"' not in line:
-                    continue
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if event.get("type") == "turn_context":
-                    model = (event.get("payload") or {}).get("model") or model
+                if isinstance(event, dict):
+                    yield event
+
+
+def session_model():
+    """从当前对话的记录里读真实模型名，避免让模型自己猜。"""
+    model = None
+    for event in session_events(os.environ.get("CODEX_THREAD_ID")):
+        if event.get("type") == "turn_context":
+            model = (event.get("payload") or {}).get("model") or model
     return model
 
 
@@ -94,7 +128,7 @@ class Meter:
 
 def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None, events=None):
     """每次都是全新的独立会话，在空文件夹里运行，不带任何项目内容。"""
-    command = [codex, "exec", "--ephemeral", "--json", "--skip-git-repo-check", "-s", sandbox,
+    command = [codex, "exec"] + (["--ephemeral"] if events is None else []) + ["--json", "--skip-git-repo-check", "-s", sandbox,
                "--disable", "memories", "-c", "notify=[]", "-m", model]
     if os.name == "nt" and sandbox == "workspace-write" and not re.search(r"(?m)^\s*(\[windows\]|windows\.)", config_text()):
         # 没设过沙箱方式时，Windows 可能不允许写文件；只对这一次运行生效。
@@ -104,13 +138,16 @@ def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None, even
     # 去掉外层 Codex 会话留下的标记，其余环境（代理、CODEX_HOME 等）保持不变。
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("CODEX_SANDBOX") and k not in ("CODEX_THREAD_ID", "CODEX_CI")}
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) if cwd is None else _keep(cwd) as folder:
-        try:
-            process = subprocess.run(command + ["-"], input=prompt.encode("utf-8"), stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, cwd=folder, env=env, timeout=TIMEOUT)
-        except subprocess.TimeoutExpired:
-            meter.add(None)
-            raise RuntimeError("超时")
+    folder = cwd or tempfile.mkdtemp()
+    try:
+        process = subprocess.run(command + ["-"], input=prompt.encode("utf-8"), stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, cwd=folder, env=env, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        meter.add(None)
+        raise RuntimeError("超时")
+    finally:
+        if cwd is None:
+            shutil.rmtree(folder, ignore_errors=True)
     answer, usage, error = "", None, ""
     for line in process.stdout.splitlines():
         try:
@@ -138,17 +175,6 @@ def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None, even
             raise Fatal(f"你的线路没有能用 {model} 的账号，请确认模型名，或稍后再试")
         raise RuntimeError(detail)
     return answer
-
-
-class _keep:
-    def __init__(self, path):
-        self.path = path
-
-    def __enter__(self):
-        return self.path
-
-    def __exit__(self, *_):
-        return False
 
 
 def fingerprint(codex, model, effort, meter):
@@ -206,16 +232,35 @@ def strings(value):
             yield from strings(child)
 
 
+def html_in(text):
+    """从一段文字、命令或补丁里取出带 svg 的完整网页。"""
+    if "<svg" not in text.lower() and "\\u003csvg" not in text.lower():
+        return []
+    versions = [text]
+    try:  # 工具参数常常是一层 JSON
+        versions += list(strings(json.loads(text)))
+    except ValueError:
+        pass
+    if "\n" not in text.strip() and "\\n" in text:  # 写在代码字符串里的换行和引号
+        versions.append(text.replace("\\r", "").replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'"))
+    pages = []
+    for version in versions:
+        if "*** Begin Patch" in version:
+            version = "\n".join(line[1:] for line in version.splitlines() if line.startswith("+"))
+        pages += re.findall(r"(?is)<!doctype html.*?</html\s*>|<html.*?</html\s*>", version)
+    return [page for page in pages if "<svg" in page.lower()]
+
+
 def find_page(folder, events, answer, started):
-    """先找本次文件夹，再找模型提到的路径，最后从它贴出或执行的代码里取。"""
+    """先找本次文件夹，再找模型提到的路径，最后从它写过的代码里取，不怕文件没写成。"""
     def newest(paths):
-        fresh = [p for p in paths if p.is_file() and p.stat().st_mtime >= started - 2]
+        fresh = [p for p in paths if p.is_file() and p.stat().st_size and p.stat().st_mtime >= started - 2]
         return max(fresh, key=lambda p: p.stat().st_mtime, default=None)
 
     page = newest([p for ext in ("*.html", "*.htm") for p in folder.rglob(ext)])
     if page:
         return page
-    texts = [answer] + [text for event in events for text in strings(event.get("item") or {})]
+    texts = [answer] + [text for event in events for text in strings(event.get("item") or event.get("payload") or {})]
     paths = []
     for text in texts:
         for match in re.findall(r"""(?:[A-Za-z]:[\\/]|~?/)[^"'`<>|*?\r\n()\[\]]*?\.html?\b""", text):
@@ -228,11 +273,10 @@ def find_page(folder, events, answer, started):
     page = newest(paths)
     if page:
         return page
-    codes = [m for text in texts for m in re.findall(r"(?is)<!doctype html.*?</html>|<html.*?</html>", text)
-             if "<svg" in m.lower()]
+    codes = [code for text in texts for code in html_in(text)]
     if codes:
         page = folder / "octopus.html"
-        page.write_text(max(codes, key=len), encoding="utf-8")
+        page.write_text(codes[-1], encoding="utf-8")
         return page
     return None
 
@@ -242,16 +286,24 @@ def octopus(codex, model, effort, meter):
     folder = Path.home() / "codex-jiangzhi" / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True)
     events, started = [], time.time()
+    answer, failure = "", None
     try:
         answer = ask(codex, prompt, model, effort, meter, "workspace-write", str(folder), events)
-    except RuntimeError:
-        if not any(folder.iterdir()):
-            folder.rmdir()
-        raise
-    page = find_page(folder, events, answer, started)
+    except RuntimeError as exc:
+        failure = exc
+    thread = next((e.get("thread_id") for e in events if e.get("type") == "thread.started"), None)
+    page = find_page(folder, events + list(session_events(thread)), answer, started)
+    if thread:  # 这次对话只为检测而开，取完代码就删掉，不留在用户的对话列表里
+        try:
+            subprocess.run([codex, "delete", "--force", thread], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
     if not page:
         if not any(folder.iterdir()):
             folder.rmdir()
+        if failure:
+            raise failure
         raise RuntimeError(f"没有生成网页。Codex 最后说：{clean(answer)[:160] or '（没说话）'}")
     try:
         webbrowser.open(page.resolve().as_uri())
