@@ -35,13 +35,16 @@ def find_codex():
     raise RuntimeError("找不到 codex 程序，请先安装命令行版 Codex 并登录")
 
 
-def config_model():
+def config_text():
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
-        text = (home / "config.toml").read_text(encoding="utf-8-sig")
-    except OSError:
-        return None
-    top = re.split(r"(?m)^\s*\[", text, maxsplit=1)[0]
+        return (home / "config.toml").read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def config_model():
+    top = re.split(r"(?m)^\s*\[", config_text(), maxsplit=1)[0]
     match = re.search(r"""(?m)^\s*model\s*=\s*["']([^"']+)["']""", top)
     return match.group(1) if match else None
 
@@ -89,10 +92,13 @@ class Meter:
             self.total[key] += usage.get(key) or 0
 
 
-def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None):
+def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None, events=None):
     """每次都是全新的独立会话，在空文件夹里运行，不带任何项目内容。"""
     command = [codex, "exec", "--ephemeral", "--json", "--skip-git-repo-check", "-s", sandbox,
                "--disable", "memories", "-c", "notify=[]", "-m", model]
+    if os.name == "nt" and sandbox == "workspace-write" and not re.search(r"(?m)^\s*(\[windows\]|windows\.)", config_text()):
+        # 没设过沙箱方式时，Windows 可能不允许写文件；只对这一次运行生效。
+        command += ["-c", "windows.sandbox=unelevated"]
     if effort:
         command += ["-c", f"model_reasoning_effort={effort}"]
     # 去掉外层 Codex 会话留下的标记，其余环境（代理、CODEX_HOME 等）保持不变。
@@ -113,6 +119,8 @@ def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None):
             continue
         if not isinstance(event, dict):
             continue
+        if events is not None:
+            events.append(event)
         item = event.get("item") or {}
         if event.get("type") == "item.completed" and item.get("type") == "agent_message":
             answer = item.get("text", "")
@@ -187,28 +195,69 @@ def candy(codex, model, effort, meter):
     return good, "✅ 答对（21）" if good else "❌ 答错（正确是 21）"
 
 
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from strings(child)
+
+
+def find_page(folder, events, answer, started):
+    """先找本次文件夹，再找模型提到的路径，最后从它贴出或执行的代码里取。"""
+    def newest(paths):
+        fresh = [p for p in paths if p.is_file() and p.stat().st_mtime >= started - 2]
+        return max(fresh, key=lambda p: p.stat().st_mtime, default=None)
+
+    page = newest([p for ext in ("*.html", "*.htm") for p in folder.rglob(ext)])
+    if page:
+        return page
+    texts = [answer] + [text for event in events for text in strings(event.get("item") or {})]
+    paths = []
+    for text in texts:
+        for match in re.findall(r"""(?:[A-Za-z]:[\\/]|~?/)[^"'`<>|*?\r\n()\[\]]*?\.html?\b""", text):
+            try:
+                path = Path(match.replace("\\\\", "\\")).expanduser()
+                if path.is_file():
+                    paths.append(path)
+            except (OSError, RuntimeError, ValueError):
+                pass
+    page = newest(paths)
+    if page:
+        return page
+    codes = [m for text in texts for m in re.findall(r"(?is)<!doctype html.*?</html>|<html.*?</html>", text)
+             if "<svg" in m.lower()]
+    if codes:
+        page = folder / "octopus.html"
+        page.write_text(max(codes, key=len), encoding="utf-8")
+        return page
+    return None
+
+
 def octopus(codex, model, effort, meter):
     prompt = (ROOT / "prompts/octopus.txt").read_text(encoding="utf-8")
     folder = Path.home() / "codex-jiangzhi" / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True)
+    events, started = [], time.time()
     try:
-        answer = ask(codex, prompt, model, effort, meter, "workspace-write", str(folder))
+        answer = ask(codex, prompt, model, effort, meter, "workspace-write", str(folder), events)
     except RuntimeError:
         if not any(folder.iterdir()):
             folder.rmdir()
         raise
-    pages = sorted(folder.rglob("*.html"), key=lambda p: p.stat().st_mtime)
-    if not pages:
-        code = re.search(r"```(?:html)?\s*\n(.*?)```", answer, re.S)
-        if not code:
-            raise RuntimeError("没有生成网页")
-        pages = [folder / "octopus.html"]
-        pages[0].write_text(code.group(1), encoding="utf-8")
+    page = find_page(folder, events, answer, started)
+    if not page:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+        raise RuntimeError(f"没有生成网页。Codex 最后说：{clean(answer)[:160] or '（没说话）'}")
     try:
-        webbrowser.open(pages[-1].as_uri())
+        webbrowser.open(page.resolve().as_uri())
     except Exception:
         pass
-    return None, f"👀 自己看图：{pages[-1]}"
+    return None, f"👀 自己看图：{page}"
 
 
 RUNNERS = {"1": fingerprint, "2": candy, "3": octopus}
@@ -225,11 +274,13 @@ def main():
     tests = ["1", "2", "3"] if "4" in args.tests else sorted(set(args.tests))
     model = args.model or session_model() or config_model()
     if not model:
-        sys.exit("不知道要测哪个模型，请用 -m 指定，例如 -m gpt-6.3-astra")
+        print("未测成：不知道要测哪个模型，请说明模型名，例如 gpt-6.3-astra")
+        sys.exit(1)
     try:
         codex = find_codex()
     except RuntimeError as exc:
-        sys.exit(str(exc))
+        print(f"未测成：{exc}")
+        sys.exit(1)
 
     meters = {t: Meter() for t in tests}
 
