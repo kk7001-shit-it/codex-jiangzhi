@@ -46,6 +46,33 @@ def config_model():
     return match.group(1) if match else None
 
 
+def session_model():
+    """从当前对话的记录里读真实模型名，避免让模型自己猜。"""
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if not thread:
+        return None
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    model = None
+    for path in (home / "sessions").glob(f"**/rollout-*{thread}.jsonl"):
+        with open(path, encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if '"turn_context"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("type") == "turn_context":
+                    model = (event.get("payload") or {}).get("model") or model
+    return model
+
+
+def clean(text):
+    """报错里去掉网址和请求编号，避免截图时露出用户的线路。"""
+    text = re.sub(r",?\s*(?:url|request id|cf-ray):\s*[^\s,]+", "", text, flags=re.I)
+    return " ".join(re.sub(r"https?://\S+", "[网址]", text).split())
+
+
 class Meter:
     """一项测试的 token 用量；失败的请求如果没有返回用量，会标记为不完整。"""
 
@@ -96,9 +123,12 @@ def ask(codex, prompt, model, effort, meter, sandbox="read-only", cwd=None):
     meter.add(usage)
     if process.returncode or error and not answer:
         if "not supported" in error:
-            raise Fatal(f"你的 Codex 用不了 {model}，请更新 Codex 或换模型（{error[:120]}）")
+            raise Fatal(f"你的 Codex 用不了 {model}，请更新 Codex 或换模型")
         detail = error or process.stderr.decode("utf-8", "replace").strip()[-300:] or "codex 运行失败"
-        raise RuntimeError(" ".join(detail.split())[:300])
+        detail = clean(detail)[:200]
+        if "no eligible account" in detail:
+            raise Fatal(f"你的线路没有能用 {model} 的账号，请确认模型名，或稍后再试")
+        raise RuntimeError(detail)
     return answer
 
 
@@ -193,7 +223,7 @@ def main():
     parser.add_argument("-r", "--effort", help="推理强度；默认指纹和糖果题用 low，章鱼用你自己的设置")
     args = parser.parse_args()
     tests = ["1", "2", "3"] if "4" in args.tests else sorted(set(args.tests))
-    model = args.model or config_model()
+    model = args.model or session_model() or config_model()
     if not model:
         sys.exit("不知道要测哪个模型，请用 -m 指定，例如 -m gpt-6.3-astra")
     try:
